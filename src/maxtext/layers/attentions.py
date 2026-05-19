@@ -1046,6 +1046,8 @@ class Attention(nnx.Module):
       rope_kwargs: dict | None = None,
       kv_cache: Optional[Array] = None,
       attention_metadata: Optional[dict[str, Any]] = None,
+      shared_kv: Optional[tuple[Array, Array]] = None,
+      return_shared_kv_state: bool = False,
   ):
     """Applies Attention on the input data.
 
@@ -1091,8 +1093,19 @@ class Attention(nnx.Module):
     qkv_sharding = create_sharding(self.mesh, input_axis_names)
 
     # apply projection.
+    # ── KV-sharing path (Gemma 4 E4B) ─────────────────────────────────
+    # When `shared_kv` is provided, this layer is one of the trailing
+    # `num_kv_shared_layers` decoder layers that reuse K/V from an
+    # earlier "store" layer (see HF modeling_gemma4.py:1234). The shared
+    # tensors are already post-K/V-norm and post-rotary, so we skip the
+    # key/value projection, K/V norms, and the rotary application on K.
+    # Q is computed and rotated normally.
     if self.config.fused_qkv:
+      assert shared_kv is None, "shared_kv is incompatible with fused_qkv"
       query, key, value = self.qkv_projection(inputs_q, proj_name="qkv_proj")
+    elif shared_kv is not None:
+      query = self.query_projection(inputs_q, out_sharding=qkv_sharding)
+      key, value = shared_kv
     else:
       query = self.query_projection(inputs_q, out_sharding=qkv_sharding)
       key = self.kv_projection(inputs_kv, proj_name="key", out_sharding=qkv_sharding)
@@ -1113,9 +1126,10 @@ class Attention(nnx.Module):
     # Apply Qwen3Next specific RMS Norm
     if (self.use_qk_norm and not is_llama4_decoder_block) or self.is_qwen3_hybrid:
       query = self.query_norm(query)
-      key = self.key_norm(key)
+      if shared_kv is None:
+        key = self.key_norm(key)
 
-    if self.use_v_norm:
+    if self.use_v_norm and shared_kv is None:
       value = self.value_norm(value)
 
     # NOTE: is_nope_layer should be used in attention mask and also used in attention tuning
@@ -1124,7 +1138,8 @@ class Attention(nnx.Module):
 
     if use_rope:
       query = self.apply_rotary_embedding(query, inputs_positions=inputs_positions, rope_kwargs=rope_kwargs)
-      key = self.apply_rotary_embedding(key, inputs_positions=inputs_positions, rope_kwargs=rope_kwargs)
+      if shared_kv is None:
+        key = self.apply_rotary_embedding(key, inputs_positions=inputs_positions, rope_kwargs=rope_kwargs)
 
     if use_qk_norm and is_llama4_decoder_block:
       l2_norm = L2Norm(eps=self.config.normalization_layer_epsilon)
@@ -1206,4 +1221,6 @@ class Attention(nnx.Module):
     if self.config.distill_beta > 0.0:
       self.sow(nnx.Intermediate, "out_projection_activations", out)
     out = checkpoint_name(out, "out_proj")
+    if return_shared_kv_state:
+      return out, kv_cache, (key, value)
     return out, kv_cache

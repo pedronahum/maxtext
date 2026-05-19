@@ -1311,7 +1311,33 @@ class NNXDecoder(nnx.Module):
     else:
       prevent_cse = maxtext_utils.should_prevent_cse_in_remat(cfg)
 
-      # Hoisted function to preserve XLA cache ID
+      # ── KV-sharing precompute (Gemma 4 E4B) ────────────────────────
+      # When `num_kv_shared_layers > 0`, the last N decoder layers
+      # reuse K/V from the LAST non-shared layer of the same attention
+      # type (sliding vs full/global). Mirrors HF modeling_gemma4.py
+      # lines 1182-1235. Today only the GEMMA4 unrolled path needs
+      # this — gated explicitly so other decoder blocks are untouched.
+      num_kv_shared = getattr(cfg, "num_kv_shared_layers", 0) or 0
+      use_kv_share = (
+          num_kv_shared > 0
+          and cfg.decoder_block == DecoderBlockType.GEMMA4
+      )
+      shared_kv_states = {}  # attention_type -> (k_post, v_post)
+      store_layer_for_type = {}  # attention_type -> layer index that stores it
+      shared_layer_types = {}  # layer index -> attention_type (for layers that consume)
+      if use_kv_share:
+        first_share_idx = cfg.num_decoder_layers - num_kv_shared
+        prev_types = [gemma4.get_attention_type(i) for i in range(first_share_idx)]
+        # The LAST occurrence of each type in prev_types is the store layer.
+        for idx, t in enumerate(prev_types):
+          store_layer_for_type[t] = idx
+        for j in range(first_share_idx, cfg.num_decoder_layers):
+          shared_layer_types[j] = gemma4.get_attention_type(j)
+
+      # Hoisted function to preserve XLA cache ID. We keep the original
+      # 3-return pure_layer_fn for the common path and add a parallel
+      # 4-return variant for KV-sharing — both shapes stay stable across
+      # the loop so XLA caches each variant once.
       def pure_layer_fn(graphdef, state_in, y_in, kv_in):
 
         if cfg.parameter_memory_host_offload:
@@ -1322,6 +1348,23 @@ class NNXDecoder(nnx.Module):
         return out_y, out_kv, nnx.state(merged_layer)
 
       checkpointed_fn = jax.checkpoint(pure_layer_fn, policy=policy, prevent_cse=prevent_cse)
+
+      if use_kv_share:
+        def pure_layer_fn_kv(graphdef, state_in, y_in, kv_in, shared_kv_in):
+          if cfg.parameter_memory_host_offload:
+            state_in = jax.tree.map(lambda x: jax.device_put(x, max_utils.device_space()), state_in)
+          merged_layer = nnx.merge(graphdef, state_in)
+          out_y, out_kv, out_skv = merged_layer(
+              y_in,
+              *layer_args,
+              kv_cache=kv_in,
+              shared_kv=shared_kv_in,
+              return_shared_kv_state=True,
+              **layer_kwargs,
+          )
+          return out_y, out_kv, out_skv, nnx.state(merged_layer)
+
+        checkpointed_fn_kv = jax.checkpoint(pure_layer_fn_kv, policy=policy, prevent_cse=prevent_cse)
 
       for lyr, layer in enumerate(self.layers):
         graphdef, state = nnx.split(layer)
@@ -1348,8 +1391,30 @@ class NNXDecoder(nnx.Module):
         if per_layer_inputs is not None:
           layer_kwargs["per_layer_input"] = per_layer_inputs[:, :, lyr, :]
 
-        y, kv_cache, new_state = checkpointed_fn(graphdef, state, y, kv_cache)
-        nnx.update(layer, new_state)
+        if use_kv_share:
+          # Layers in [first_share_idx, num_decoder_layers) consume
+          # shared K/V from the corresponding store layer (keyed by
+          # attention_type). Other layers run normally; the LAST
+          # non-shared layer of each type emits its post-norm/rotary
+          # K/V tensors so the consumers can reuse them.
+          is_shared = lyr in shared_layer_types
+          is_store = lyr in store_layer_for_type.values()
+          if is_shared:
+            skv_in = shared_kv_states[shared_layer_types[lyr]]
+            y, kv_cache, skv_out, new_state = checkpointed_fn_kv(
+                graphdef, state, y, kv_cache, skv_in
+            )
+          else:
+            y, kv_cache, skv_out, new_state = checkpointed_fn_kv(
+                graphdef, state, y, kv_cache, None
+            )
+          nnx.update(layer, new_state)
+          if is_store:
+            this_type = gemma4.get_attention_type(lyr)
+            shared_kv_states[this_type] = skv_out
+        else:
+          y, kv_cache, new_state = checkpointed_fn(graphdef, state, y, kv_cache)
+          nnx.update(layer, new_state)
 
         if kv_caches is not None and kv_cache is not None:
           if cfg.decoder_block == DecoderBlockType.QWEN3_NEXT:

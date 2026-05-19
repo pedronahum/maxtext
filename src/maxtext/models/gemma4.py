@@ -368,6 +368,8 @@ class Gemma4DecoderLayer(nnx.Module):
       kv_cache=None,
       attention_metadata=None,
       per_layer_input=None,
+      shared_kv=None,
+      return_shared_kv_state=False,
   ):
     cfg = self.config
     # Unpack inputs if it's a tuple (e.g. from a previous layer returning (hidden_states, kv_cache))
@@ -390,18 +392,38 @@ class Gemma4DecoderLayer(nnx.Module):
     if self.attention_type != AttentionType.LOCAL_SLIDING:
       bidirectional_mask = None
 
-    # Self-attention block
-    attention_lnx, kv_cache = self.self_attention(
-        lnx,
-        lnx,
-        decoder_positions,
-        decoder_segment_ids=decoder_segment_ids,
-        deterministic=deterministic,
-        model_mode=model_mode,
-        bidirectional_mask=bidirectional_mask,
-        kv_cache=kv_cache,
-        attention_metadata=attention_metadata,
-    )
+    # Self-attention block. For Gemma 4 E4B, layers in the trailing
+    # `num_kv_shared_layers` block reuse K/V from an earlier "store"
+    # layer of the same attention type. When `return_shared_kv_state=True`,
+    # attention returns the post-norm/rotary K/V so the caller (NNXDecoder)
+    # can stash it for downstream shared layers.
+    if return_shared_kv_state:
+      attention_lnx, kv_cache, shared_kv_out = self.self_attention(
+          lnx,
+          lnx,
+          decoder_positions,
+          decoder_segment_ids=decoder_segment_ids,
+          deterministic=deterministic,
+          model_mode=model_mode,
+          bidirectional_mask=bidirectional_mask,
+          kv_cache=kv_cache,
+          attention_metadata=attention_metadata,
+          shared_kv=shared_kv,
+          return_shared_kv_state=True,
+      )
+    else:
+      attention_lnx, kv_cache = self.self_attention(
+          lnx,
+          lnx,
+          decoder_positions,
+          decoder_segment_ids=decoder_segment_ids,
+          deterministic=deterministic,
+          model_mode=model_mode,
+          bidirectional_mask=bidirectional_mask,
+          kv_cache=kv_cache,
+          attention_metadata=attention_metadata,
+      )
+      shared_kv_out = None
     if cfg.use_post_attn_norm:
       attention_lnx = self.post_self_attention_norm(attention_lnx)
     attention_lnx = nn.with_logical_constraint(attention_lnx, self.activation_axis_names)
@@ -464,6 +486,8 @@ class Gemma4DecoderLayer(nnx.Module):
       return (layer_output, stacked_kv_cache, layer_idx + 1), None
     elif cfg.scan_layers:
       return layer_output, None
+    elif return_shared_kv_state:
+      return layer_output, kv_cache, shared_kv_out
     else:
       return layer_output, kv_cache
 

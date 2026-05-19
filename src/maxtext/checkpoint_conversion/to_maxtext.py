@@ -336,9 +336,24 @@ def get_maxtext_model_info(config):
   max_logging.log("MaxText abstract model and state initialized.")
 
   # preprocess state
+  #
+  # The NNX path (enable_nnx=true + pure_nnx_decoder=true) emits DictKey
+  # entries with integer payloads for indexed collections — e.g. for
+  # `decoder.layers[0].mlp.wi_0.kernel` the path tuple looks like
+  # (DictKey('decoder'), DictKey('layers'), DictKey(0), DictKey('mlp'),
+  # DictKey('wi_0'), DictKey('kernel')). The legacy linen path produced
+  # the same param using a single string key 'layers_0'. Param mappings
+  # are keyed on the latter form, so we merge an integer DictKey into
+  # the immediately preceding string segment with an underscore.
   maxtext_abstract_dict = {}
   for mt_target_idx, (path_tuple, abstract_leaf_value) in enumerate(abstract_params_flat):
-    key_parts = [k.key for k in path_tuple if hasattr(k, "key")]
+    raw_keys = [k.key for k in path_tuple if hasattr(k, "key")]
+    key_parts = []
+    for k in raw_keys:
+      if isinstance(k, int) and key_parts:
+        key_parts[-1] = f"{key_parts[-1]}_{k}"
+      else:
+        key_parts.append(str(k))
     mt_param_key = "params-" + "-".join(key_parts)
     mt_target_shape = abstract_leaf_value.shape
     maxtext_abstract_dict[mt_param_key] = (mt_target_idx, mt_target_shape)
