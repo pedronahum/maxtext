@@ -46,7 +46,12 @@ use_post_ffw_norm: true
 
 # Attention
 sliding_window_size: 512
-share_kv_projections: true
+# E4B (unlike 26b/31b) sets `attention_k_eq_v: false` in HF config — V is
+# a separate projection at every layer (global included). Keeping V tied
+# to K via share_kv_projections=true silently drops the V weights at
+# global layers during conversion and breaks parity on the residual
+# stream. See https://huggingface.co/google/gemma-4-e4b-it/blob/main/config.json
+share_kv_projections: false
 v_norm_with_scale: false
 num_kv_shared_layers: 18
 
