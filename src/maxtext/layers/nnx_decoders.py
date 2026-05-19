@@ -297,10 +297,68 @@ class NNXDecoder(nnx.Module):
           rngs=rngs,
       )
 
+    # ── Per-Layer Embeddings (PLE) model-level layers — Gemma 4 E4B only ──
+    # Three top-level objects materialise the model-side half of the PLE
+    # plumbing. Each decoder layer holds the OTHER half (input_gate /
+    # projection / post_norm) and consumes the per-layer-input slice
+    # computed here. See HF Gemma4TextModel.__init__ lines 1591-1608
+    # for the reference implementation.
+    self.use_per_layer_embeddings = getattr(config, "use_per_layer_embeddings", False)
+    if self.use_per_layer_embeddings:
+      ple_dim = config.hidden_size_per_layer_input
+      # Token-identity branch: vocab → (num_layers * PLEDim). The HF
+      # implementation uses a "scaled" embedding that multiplies by
+      # sqrt(PLEDim) at call time; we replicate that scaling at the
+      # call site in __call__ rather than baking it into Embed.
+      self.embed_tokens_per_layer = Embed(
+          num_embeddings=config.vocab_size,
+          num_features=config.num_decoder_layers * ple_dim,
+          dtype=config.dtype,
+          embedding_init=nn.initializers.normal(stddev=1.0),
+          config=config,
+          mesh=self.mesh,
+          rngs=rngs,
+      )
+      # Context-aware branch: emb_dim → (num_layers * PLEDim). The HF
+      # scale is `1/sqrt(hidden_size)`; we apply that at the call site.
+      self.per_layer_model_projection = linears.DenseGeneral(
+          in_features_shape=config.emb_dim,
+          out_features_shape=config.num_decoder_layers * ple_dim,
+          weight_dtype=config.weight_dtype,
+          dtype=config.dtype,
+          kernel_axes=("embed", None),
+          shard_mode=config.shard_mode,
+          matmul_precision=self.config.matmul_precision,
+          rngs=rngs,
+      )
+      # RMSNorm over PLEDim applied to each per-layer slice of the
+      # context-aware branch. NOT over emb_dim — see HF line 1608.
+      self.per_layer_projection_norm = self.get_norm_layer(
+          num_features=ple_dim, rngs=rngs)(
+          dtype=config.dtype,
+          weight_dtype=config.weight_dtype,
+          epsilon=config.normalization_layer_epsilon,
+          kernel_axes=("norm",),
+          parameter_memory_host_offload=config.parameter_memory_host_offload,
+      )
+
     self.scanned_layers = None
     self.is_deepseek = self.config.decoder_block == DecoderBlockType.DEEPSEEK
     self.is_gemma3 = self.config.decoder_block == DecoderBlockType.GEMMA3
     self.is_gemma4 = self.config.decoder_block == DecoderBlockType.GEMMA4
+
+    # PLE requires the unrolled layer path (scan_layers=false). The scan
+    # path's nn.scan over Gemma4ScannableBlock makes the
+    # per_layer_inputs scan-state plumbing non-trivial; the unrolled
+    # path already supports the same inference perf profile for E4B-
+    # scale models. Enforce the requirement loudly rather than silently
+    # producing wrong logits.
+    if self.use_per_layer_embeddings and self.config.scan_layers:
+      raise ValueError(
+          "use_per_layer_embeddings=True requires scan_layers=false "
+          "in MaxText today. The scan path's per_layer_inputs "
+          "carry plumbing is not yet implemented; set "
+          "scan_layers=false in your run config to use Gemma 4 E4B.")
 
     if self.config.scan_layers:
       if self.is_deepseek:
@@ -1112,6 +1170,30 @@ class NNXDecoder(nnx.Module):
       # (batch, length, emb_dim) --> (batch, length, mhc_expansion_rate, emb_dim)
       y = mhc_expand(y)
 
+    # ── Compute per_layer_inputs (Gemma 4 E4B only) ─────────────────────
+    # Token-identity branch (A) + context-aware branch (B), normalised
+    # and mixed at 1/sqrt(2). Mirrors HF Gemma4TextModel.forward lines
+    # 1649-1652 + Gemma4TextModel.get_per_layer_inputs +
+    # .project_per_layer_inputs. The result is sliced per-layer
+    # downstream and consumed by each Gemma4DecoderLayer's PLE inject.
+    per_layer_inputs = None
+    if getattr(self, "use_per_layer_embeddings", False):
+      ple_dim = cfg.hidden_size_per_layer_input
+      num_layers = cfg.num_decoder_layers
+      # Branch A: embed_tokens_per_layer[ids] * sqrt(PLEDim).
+      ple_a = self.embed_tokens_per_layer(decoder_input_tokens, model_mode=model_mode)
+      ple_scale_a = jnp.asarray(ple_dim, dtype=cfg.dtype) ** 0.5
+      ple_a = ple_a * ple_scale_a
+      ple_a = ple_a.reshape(*ple_a.shape[:-1], num_layers, ple_dim)
+      # Branch B: per_layer_model_projection(inputs_embeds) * 1/sqrt(emb_dim),
+      # reshaped to [B, T, num_layers, PLEDim], RMS-normed over PLEDim.
+      ple_b_scale = jnp.asarray(cfg.emb_dim, dtype=cfg.dtype) ** -0.5
+      ple_b = self.per_layer_model_projection(y) * ple_b_scale
+      ple_b = ple_b.reshape(*ple_b.shape[:-1], num_layers, ple_dim)
+      ple_b = self.per_layer_projection_norm(ple_b)
+      # Mix: (A + B) * 1/sqrt(2).
+      per_layer_inputs = (ple_a + ple_b) * jnp.asarray(0.5, dtype=cfg.dtype) ** 0.5
+
     layer_args = (decoder_segment_ids, decoder_positions, deterministic, model_mode)
 
     layer_kwargs = {}
@@ -1257,6 +1339,14 @@ class NNXDecoder(nnx.Module):
         input_tokens = decoder_input_tokens if cfg.engram_layers else None
         if input_tokens is not None:
           layer_kwargs["decoder_input_tokens"] = input_tokens
+
+        # Gemma 4 E4B: thread the per-layer PLE slice for this layer
+        # through layer_kwargs. The pure_layer_fn closure captures
+        # layer_kwargs by reference, so mutating the dict here lets
+        # each iteration's call see its own slice. Shapes are the same
+        # across iterations so JAX reuses the compiled XLA program.
+        if per_layer_inputs is not None:
+          layer_kwargs["per_layer_input"] = per_layer_inputs[:, :, lyr, :]
 
         y, kv_cache, new_state = checkpointed_fn(graphdef, state, y, kv_cache)
         nnx.update(layer, new_state)

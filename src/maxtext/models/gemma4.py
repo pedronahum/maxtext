@@ -29,7 +29,7 @@ from maxtext.layers import moe
 from maxtext.layers import nnx_wrappers
 from maxtext.layers import quantizations
 from maxtext.layers.attentions import Attention
-from maxtext.layers.linears import MlpBlock
+from maxtext.layers.linears import DenseGeneral, MlpBlock
 
 import jax.sharding
 from maxtext.layers.normalizations import RMSNorm
@@ -301,6 +301,54 @@ class Gemma4DecoderLayer(nnx.Module):
 
     self.layer_scalar = nnx.Param(jnp.ones((1,), dtype=config.weight_dtype), sharding=(None,))
 
+    # ── Per-Layer Embeddings (PLE) inject — Gemma 4 E4B only ──────────
+    # When enabled by config.use_per_layer_embeddings, three small layers
+    # run AFTER the MLP residual add and BEFORE the layer_scalar multiply
+    # (mirrors HF Gemma4TextDecoderLayer.forward lines 1428-1435):
+    #
+    #   residual = h
+    #   h = per_layer_input_gate(h)        Dim → PLEDim
+    #   h = gelu_approximate(h)
+    #   h = h * per_layer_input            elementwise [B, T, PLEDim]
+    #   h = per_layer_projection(h)        PLEDim → Dim
+    #   h = post_per_layer_input_norm(h)   RMSNorm over Dim
+    #   h = residual + h
+    #
+    # per_layer_input is the per-layer slice of the model-level
+    # per_layer_inputs tensor (computed once in NNXDecoder from
+    # embed_tokens_per_layer + per_layer_model_projection +
+    # per_layer_projection_norm) and is passed in via __call__.
+    self.use_per_layer_embeddings = getattr(config, "use_per_layer_embeddings", False)
+    if self.use_per_layer_embeddings:
+      ple_dim = config.hidden_size_per_layer_input
+      self.per_layer_input_gate = DenseGeneral(
+          in_features_shape=config.emb_dim,
+          out_features_shape=ple_dim,
+          weight_dtype=config.weight_dtype,
+          dtype=config.dtype,
+          kernel_axes=("embed", None),
+          shard_mode=config.shard_mode,
+          matmul_precision=config.matmul_precision,
+          rngs=self.rngs,
+      )
+      self.per_layer_projection = DenseGeneral(
+          in_features_shape=ple_dim,
+          out_features_shape=config.emb_dim,
+          weight_dtype=config.weight_dtype,
+          dtype=config.dtype,
+          kernel_axes=(None, "embed"),
+          shard_mode=config.shard_mode,
+          matmul_precision=config.matmul_precision,
+          rngs=self.rngs,
+      )
+      self.post_per_layer_input_norm = RMSNorm(
+          num_features=config.emb_dim,
+          dtype=config.dtype,
+          weight_dtype=config.weight_dtype,
+          kernel_axes=("norm",),
+          rngs=self.rngs,
+      )
+
     if model_mode == MODEL_MODE_PREFILL:
       self.activation_axis_names = ("activation_batch", "prefill_activation_norm_length", "activation_embed")
     else:
@@ -319,6 +367,7 @@ class Gemma4DecoderLayer(nnx.Module):
       bidirectional_mask=None,
       kv_cache=None,
       attention_metadata=None,
+      per_layer_input=None,
   ):
     cfg = self.config
     # Unpack inputs if it's a tuple (e.g. from a previous layer returning (hidden_states, kv_cache))
@@ -375,6 +424,21 @@ class Gemma4DecoderLayer(nnx.Module):
     mlp_lnx = nn.with_logical_constraint(mlp_lnx, self.activation_axis_names)
 
     next_layer_addition = mlp_lnx + residual
+
+    # PLE inject — Gemma 4 E4B only. Runs AFTER the MLP residual add and
+    # BEFORE the layer_scalar multiply. See HF Gemma4TextDecoderLayer
+    # forward lines 1428-1435 for the reference implementation.
+    if self.use_per_layer_embeddings and per_layer_input is not None:
+      ple_residual = next_layer_addition
+      ple = self.per_layer_input_gate(next_layer_addition)         # Dim → PLEDim
+      # HF uses `gelu_pytorch_tanh` (the tanh-approximation variant);
+      # `jax.nn.gelu(approximate=True)` is the exact equivalent.
+      ple = jax.nn.gelu(ple, approximate=True)
+      ple = ple * per_layer_input                                  # elementwise [B, T, PLEDim]
+      ple = self.per_layer_projection(ple)                         # PLEDim → Dim
+      ple = self.post_per_layer_input_norm(ple)                    # RMSNorm over Dim
+      next_layer_addition = ple_residual + ple
+
     layer_output = next_layer_addition
     layer_output = layer_output * jnp.asarray(self.layer_scalar.value, cfg.dtype)
 
@@ -464,22 +528,44 @@ class Gemma4ScannableBlock(nnx.Module):
       page_state=None,
       previous_chunk=None,
       bidirectional_mask=None,
+      per_layer_inputs=None,
   ):
+    """Run the block's `num_of_layers` decoder layers in sequence.
+
+    `per_layer_inputs` (Gemma 4 E4B only) is the model-level
+    [Batch, Seq, num_of_layers, PLEDim] tensor; each layer in this
+    block consumes its `per_layer_inputs[:, :, layer_id, :]` slice
+    for the post-MLP PLE inject. When `use_per_layer_embeddings` is
+    disabled (the 26b / 31b path), `per_layer_inputs` stays None and
+    each layer's PLE inject branch is a no-op.
+
+    Note: PLE requires the unrolled layer path (config.scan_layers=
+    false). The scan path's nn.scan over Gemma4ScannableBlock makes
+    the layer_id-to-global-position mapping non-trivial for the PLE
+    slice; the simpler unrolled flow already supports the same
+    inference perf profile we care about for E4B.
+    """
     inputs = nn.with_logical_constraint(inputs, ("activation_batch", "activation_norm_length", "activation_embed"))
     inputs = checkpoint_name(inputs, "decoder_layer_input")
     y = inputs
 
     for layer_id in range(self.num_of_layers):
+      layer_kwargs = dict(
+          previous_chunk=previous_chunk,
+          page_state=page_state,
+          slot=slot,
+          bidirectional_mask=bidirectional_mask,
+      )
+      if per_layer_inputs is not None:
+        # per_layer_inputs shape: [Batch, Seq, num_of_layers, PLEDim].
+        layer_kwargs["per_layer_input"] = per_layer_inputs[:, :, layer_id, :]
       y, _ = getattr(self, f"layers_{layer_id}")(
           y,
           decoder_segment_ids,
           decoder_positions,
           deterministic,
           model_mode,
-          previous_chunk=previous_chunk,
-          page_state=page_state,
-          slot=slot,
-          bidirectional_mask=bidirectional_mask,
+          **layer_kwargs,
       )
 
     return y, None
