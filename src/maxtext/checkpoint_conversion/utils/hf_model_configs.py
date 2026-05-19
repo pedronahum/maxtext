@@ -144,14 +144,50 @@ gemma4_31b_dict["text_config"].update(
 )
 
 
+# Gemma 4 E4B ("Efficient 4B"): 4B-param DENSE variant of Gemma 4. Unlike
+# the 26b (MoE) and 31b (dense, larger) configs above, E4B uses Per-Layer
+# Embeddings (PLE) — a parameter-efficient extra embedding table that
+# specialises activations per layer — and shares K/V across the last 18
+# layers (num_kv_shared_layers=18). HF model id: google/gemma-4-e4b-it.
+gemma4_e4b_dict = gemma4_26b_dict.copy()
+gemma4_e4b_dict["text_config"] = gemma4_26b_dict["text_config"].copy()
+gemma4_e4b_dict["text_config"].update(
+    {
+        "enable_moe_block": False,
+        "hidden_size": 2560,
+        "intermediate_size": 10240,
+        "layer_types": [
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "full_attention",
+        ]
+        * 7,
+        "num_attention_heads": 8,
+        "num_experts": None,
+        "num_global_key_value_heads": 2,
+        "num_hidden_layers": 42,
+        "num_key_value_heads": 2,
+        "sliding_window": 512,
+        "hidden_size_per_layer_input": 256,
+        "num_kv_shared_layers": 18,
+        "top_k_experts": None,
+    }
+)
+
+
 try:
   # Will execute successfully if Transformers is updated with Gemma 4 support
   gemma4_26b_config = transformers.Gemma4Config(**gemma4_26b_dict)
   gemma4_31b_config = transformers.Gemma4Config(**gemma4_31b_dict)
+  gemma4_e4b_config = transformers.Gemma4Config(**gemma4_e4b_dict)
 except AttributeError:
   # Graceful fallback to raw dict-based PTConfig if Gemma 4 natively is missing
   gemma4_26b_config = PTConfig(**gemma4_26b_dict)  # pytype: disable=wrong-arg-types
   gemma4_31b_config = PTConfig(**gemma4_31b_dict)  # pytype: disable=wrong-arg-types
+  gemma4_e4b_config = PTConfig(**gemma4_e4b_dict)  # pytype: disable=wrong-arg-types
 
 
 gemma3_4b_config = transformers.Gemma3Config(
@@ -1185,6 +1221,7 @@ HF_MODEL_CONFIGS = {
     "gemma3-27b": gemma3_27b_config,
     "gemma4-26b": gemma4_26b_config,
     "gemma4-31b": gemma4_31b_config,
+    "gemma4-e4b": gemma4_e4b_config,
     "qwen2.5-1.5b": qwen25_1_5b_config,
     "qwen2.5-7b": qwen25_7b_config,
     "qwen2.5-14b": qwen25_14b_config,

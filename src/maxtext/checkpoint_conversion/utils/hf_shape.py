@@ -194,6 +194,19 @@ def GEMMA4_HF_WEIGHTS_TO_SHAPE(config):
   shapes[f"{text_base}.embed_tokens.weight"] = [vocab_size, hidden_size]
   shapes[f"{text_base}.norm.weight"] = [hidden_size]
 
+  # ── Per-Layer Embeddings (PLE) — Gemma 4 E4B only ────────────────
+  # See HF Gemma4TextModel.__init__ lines 1591-1608: a second scaled
+  # embedding table [vocab, num_layers * PLEDim], a projection of the
+  # main embedding into the same shape, and an RMSNorm over PLEDim.
+  # The 26b/31b variants have hidden_size_per_layer_input=0 so the
+  # block is skipped.
+  ple_dim = text_cfg.get("hidden_size_per_layer_input", 0) or 0
+  if ple_dim:
+    ple_concat = num_hidden_layers * ple_dim
+    shapes[f"{text_base}.embed_tokens_per_layer.weight"] = [vocab_size, ple_concat]
+    shapes[f"{text_base}.per_layer_model_projection.weight"] = [ple_concat, hidden_size]
+    shapes[f"{text_base}.per_layer_projection_norm.weight"] = [ple_dim]
+
   for i in range(num_hidden_layers):
     hf_prefix = f"{text_base}.layers.{i}"
     is_global = (i % 6) == 5
@@ -221,6 +234,12 @@ def GEMMA4_HF_WEIGHTS_TO_SHAPE(config):
     shapes[f"{hf_prefix}.pre_feedforward_layernorm.weight"] = [hidden_size]
     shapes[f"{hf_prefix}.post_feedforward_layernorm.weight"] = [hidden_size]
     shapes[f"{hf_prefix}.layer_scalar"] = [1]
+
+    # Per-layer PLE tensors (Gemma 4 E4B only).
+    if ple_dim:
+      shapes[f"{hf_prefix}.per_layer_input_gate.weight"] = [ple_dim, hidden_size]
+      shapes[f"{hf_prefix}.per_layer_projection.weight"] = [hidden_size, ple_dim]
+      shapes[f"{hf_prefix}.post_per_layer_input_norm.weight"] = [hidden_size]
 
     if num_experts > 1:
       shapes[f"{hf_prefix}.pre_feedforward_layernorm_2.weight"] = [hidden_size]
@@ -920,6 +939,7 @@ HF_SHAPE = {
     "gemma3-27b": GEMMA3_HF_WEIGHTS_TO_SHAPE,
     "gemma4-26b": GEMMA4_HF_WEIGHTS_TO_SHAPE,
     "gemma4-31b": GEMMA4_HF_WEIGHTS_TO_SHAPE,
+    "gemma4-e4b": GEMMA4_HF_WEIGHTS_TO_SHAPE,
     "qwen2.5-1.5b": QWEN_HF_WEIGHTS_TO_SHAPE,
     "qwen2.5-7b": QWEN_HF_WEIGHTS_TO_SHAPE,
     "qwen2.5-14b": QWEN_HF_WEIGHTS_TO_SHAPE,

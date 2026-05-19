@@ -2233,6 +2233,7 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False
   tcfg = config.get("text_config", config)
   nlayers = tcfg["num_hidden_layers"]
   share_kv_projections = maxtext_config.share_kv_projections
+  use_per_layer_embeddings = getattr(maxtext_config, "use_per_layer_embeddings", False)
   # Gemma 4 uses a block pattern of length 6: 5 local, 1 global
   vcfg = config.get("vision_config", {})
   text_base = "model.language_model" if vcfg else "model"
@@ -2240,6 +2241,22 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False
       "params-token_embedder-embedding": f"{text_base}.embed_tokens.weight",
       "params-decoder-decoder_norm-scale": f"{text_base}.norm.weight",
   }
+  # ── Model-level PLE tensors (Gemma 4 E4B only) ────────────────────
+  # See HF Gemma4TextModel.__init__ lines 1591-1608: a second scaled
+  # embedding table of shape [vocab, num_layers * PLEDim], a projection
+  # of the main embedding into the same shape, and an RMSNorm over
+  # PLEDim. These materialise the model-side half of the PLE plumbing;
+  # per-layer halves (input_gate / projection / post_norm) live under
+  # the per-layer prefix below.
+  if use_per_layer_embeddings:
+    mapping.update({
+        "params-decoder-embed_tokens_per_layer-embedding":
+            f"{text_base}.embed_tokens_per_layer.weight",
+        "params-decoder-per_layer_model_projection-kernel":
+            f"{text_base}.per_layer_model_projection.weight",
+        "params-decoder-per_layer_projection_norm-scale":
+            f"{text_base}.per_layer_projection_norm.weight",
+    })
   if vcfg:
     nvis = vcfg.get("num_hidden_layers", 0)
     mapping.update(
@@ -2524,6 +2541,19 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False
               f"{prefix}-layer_scalar": f"{hf_prefix}.layer_scalar",
           }
       )
+      # ── Per-layer PLE tensors (Gemma 4 E4B only) ──────────────────
+      # The three per-layer halves of PLE: a Dim → PLEDim gate, a
+      # PLEDim → Dim projection, and an RMSNorm over Dim. See HF
+      # Gemma4TextDecoderLayer.__init__ lines 1366-1371.
+      if use_per_layer_embeddings:
+        mapping.update({
+            f"{prefix}-per_layer_input_gate-kernel":
+                f"{hf_prefix}.per_layer_input_gate.weight",
+            f"{prefix}-per_layer_projection-kernel":
+                f"{hf_prefix}.per_layer_projection.weight",
+            f"{prefix}-post_per_layer_input_norm-scale":
+                f"{hf_prefix}.post_per_layer_input_norm.weight",
+        })
   mapping = {k: v for k, v in mapping.items() if v is not None}
   return mapping
 
@@ -2589,6 +2619,19 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False
   hooks["params-decoder-decoder_norm-scale"] = scale_rmsnorm_layer
   # REMOVED: logits_dense-kernel hook (handled by logits_via_embedding: True)
 
+  # ── Model-level PLE hooks (Gemma 4 E4B only) ─────────────────────
+  # The embed_tokens_per_layer table is stored AS-IS — the *sqrt(PLEDim)
+  # scale that HF's Gemma4TextScaledWordEmbedding applies at forward
+  # time is replicated at the MaxText call site (in NNXDecoder.__call__)
+  # rather than baked into the weight, so no hook is needed.
+  # per_layer_model_projection-kernel needs the standard reshape_kernel
+  # transpose (HF [out, in] → MaxText [in, out]). per_layer_projection_norm
+  # is a plain RMSNorm scale.
+  use_per_layer_embeddings = getattr(maxtext_config, "use_per_layer_embeddings", False)
+  if use_per_layer_embeddings:
+    hooks["params-decoder-per_layer_model_projection-kernel"] = reshape_kernel
+    hooks["params-decoder-per_layer_projection_norm-scale"] = scale_rmsnorm_layer
+
   kernel_keys = [
       "self_attention-query-kernel",
       "self_attention-key-kernel",
@@ -2601,6 +2644,13 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False
       "mlp-moe_block-shared_experts-wi_1-kernel",
       "mlp-moe_block-shared_experts-wo-kernel",
   ]
+  # Per-layer PLE kernel keys (Gemma 4 E4B only) — gated to keep the
+  # 26b/31b paths byte-identical with prior runs.
+  if use_per_layer_embeddings:
+    kernel_keys.extend([
+        "per_layer_input_gate-kernel",
+        "per_layer_projection-kernel",
+    ])
   moe_kernel_keys = [
       # `gate-kernel` (router) has shape [feature, num_experts] in MaxText, but [num_experts, feature] in HF
       "mlp-moe_block-MoeBlock_0-gate-kernel",
@@ -2621,6 +2671,9 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False
           "post_ffw_norm-scale",
       ]
   )
+  # Per-layer PLE norm key (Gemma 4 E4B only).
+  if use_per_layer_embeddings:
+    norm_keys.append("post_per_layer_input_norm-scale")
 
   num_experts = tcfg.get("num_experts")
   num_experts = num_experts if num_experts is not None else 1
@@ -2915,6 +2968,7 @@ PARAM_MAPPING = {
     "gemma3-27b": GEMMA3_MAXTEXT_TO_HF_PARAM_MAPPING,
     "gemma4-26b": GEMMA4_MAXTEXT_TO_HF_PARAM_MAPPING,
     "gemma4-31b": GEMMA4_MAXTEXT_TO_HF_PARAM_MAPPING,
+    "gemma4-e4b": GEMMA4_MAXTEXT_TO_HF_PARAM_MAPPING,
     "qwen2.5-1.5b": QWEN_MAXTEXT_TO_HF_PARAM_MAPPING,
     "qwen2.5-7b": QWEN_MAXTEXT_TO_HF_PARAM_MAPPING,
     "qwen2.5-14b": QWEN_MAXTEXT_TO_HF_PARAM_MAPPING,
@@ -2961,6 +3015,7 @@ HOOK_FNS = {
     "gemma3-27b": GEMMA3_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "gemma4-26b": GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "gemma4-31b": GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN,
+    "gemma4-e4b": GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "qwen2.5-1.5b": QWEN_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "qwen2.5-7b": QWEN_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "qwen2.5-14b": QWEN_MAXTEXT_TO_HF_PARAM_HOOK_FN,
