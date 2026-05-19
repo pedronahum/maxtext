@@ -237,6 +237,7 @@ ModelName = Literal[
     "gemma3-27b",
     "gemma4-26b",
     "gemma4-31b",
+    "gemma4-e4b",
     "qwen2.5-1.5b",
     "qwen2.5-7b",
     "qwen2.5-14b",
@@ -506,6 +507,14 @@ class ModelArchitecture(BaseModel):
       description="Whether to apply scale on query and key normalizations (default True).",
   )
   v_norm_with_scale: bool = Field(True, description="Whether to apply scale on value normalization (default True).")
+  use_per_layer_embeddings: bool = Field(
+      False,
+      description="If True, enable Per-Layer Embeddings (PLE) as in Gemma 4 E4B.",
+  )
+  hidden_size_per_layer_input: NonNegativeInt = Field(
+      0,
+      description="Dimension of the per-layer-embedding input fed into each decoder layer's PLE inject block.",
+  )
 
 
 class MTP(BaseModel):
@@ -556,6 +565,10 @@ class Attention(BaseModel):
   global_num_kv_heads: int = Field(
       0,
       description="If greater than 0, sets the number of KV heads for global attention.",
+  )
+  num_kv_shared_layers: NonNegativeInt = Field(
+      0,
+      description="Number of trailing decoder layers that share KV projections with an earlier layer (Gemma 4 E4B).",
   )
   attention_sink: bool = Field(False, description="If True, enables attention sinks.")
   float32_qk_product: bool = Field(False, description="In dot-product attention, cast query-key product to fp32.")
